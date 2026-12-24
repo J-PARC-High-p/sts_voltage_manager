@@ -1,4 +1,10 @@
 #!/usr/bin/python3
+import csv
+from pathlib import Path
+import threading
+import queue
+import math
+import copy
 import subprocess
 import time
 from datetime import datetime
@@ -6,7 +12,9 @@ from datetime import datetime
 import sys
 
 import tkinter as tk
-from tkinter import simpledialog
+from tkinter import simpledialog, messagebox, filedialog
+import checkbox_csv
+import voltage_cache as cache
 from tkinter import font
 import tkinter.ttk as ttk
 
@@ -14,16 +22,40 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 import matplotlib.pyplot as plt
 
-display_nrow = 3
-display_ncol = 1
-window_width = 1550
-window_height =800
+
+iwin = -1
+
+if len(sys.argv) > 1:
+    try:
+        iwin = int(sys.argv[1])
+    except:
+        print(f'{sys.argv[0]} [1/2]')
+        exit(1)
+
+if iwin == 1:
+    display_nrow = 3
+    display_ncol = 2
+elif iwin == 2:
+    display_nrow = 3
+    display_ncol = 2
+else:
+    display_nrow = 6
+    display_ncol = 2
+window_width = 1560
+window_height = 810
 
 file_name = "./Vch_name.txt"
 
 ip = '192.168.48.46'
 
-d_sens = {0:'test', 1:'GBT', 2:'RP', 3:'104', 4:'106', 5:'107', 6:'109', 7:'207', 8:'RP', 9:'GBT'}
+#d_sens = {0:'test', 1:'GBT', 2:'RP', 3:'104', 4:'106', 5:'107', 6:'109', 7:'207', 8:'RP', 9:'GBT'}
+#d_sens = {0:'101', 1:'102', 2:'207', 3:'104', 4:'106', 5:'107', 6:'109', 7:'RP', 8:'GBT', 9:'RP'}
+if iwin == 1:
+    d_sens = {0:'101', 1:'102', 2:'103', 3:'104', 4:'106', 5:'107'}
+elif iwin == 2:
+    d_sens = {0:'108', 1:'109', 2:'206', 3:'207', 4:'RP', 5:'GBT'}
+else:
+    d_sens = {0:'101', 1:'102', 2:'103', 3:'104', 4:'106', 5:'107', 6:'108', 7:'109', 8:'206', 9:'207', 10:'RP', 11:'GBT', 12:'RP'}
 
 update_time = 1 #second
 
@@ -32,8 +64,9 @@ name_to_number = {}
 
 all_snmp_walk_status = {}
 
-int_ramptask_value = False
-graph_update_running_graph = False
+text_update_items = []
+button_update_items = []
+
 
 gbt_s_nm = 0
 rp_s_nm = 0
@@ -41,13 +74,35 @@ rp_s_nm = 0
 gbt_sensors = []
 rp_sensors = []
 
-hv_sensors = []
 
-object_list = ['outputVoltage','outputSwitch','outputUserConfig','outputMeasurementSenseVoltage','outputMeasurementCurrent', 'outputSupervisionMaxTerminalVoltage','outputMeasurementTerminalVoltage']
+object_list = ['outputVoltage','outputSwitch','outputUserConfig','outputMeasurementSenseVoltage','outputMeasurementCurrent', 'outputSupervisionMaxTerminalVoltage','outputMeasurementTerminalVoltage', cache.STATUS]
+
+all_snmp_walk_status = {}
 
 for obj in object_list:
     all_snmp_walk_status[obj]={}
 
+snmp_data_lock = threading.Lock()
+display_sample = None
+snmp_thread_running = True
+
+text_widget_map ={}     # key=(oid, ch_number) -> [("sensor", label, row, sens_name), ("device", label, ch_name)]
+max_tv_edit_enabled = False
+max_tv_labels = []
+
+button_widget_map = {}  # key=(special, ch_number) -> [("onoff_sensor", button, row, sens_name), ...]
+
+def add_text_widget_binding(oid, ch_name, item):
+    ch_number = str(search_ch_number(ch_name))
+    key = (oid, ch_number)
+    text_widget_map.setdefault(key, []).append(item)
+
+def add_button_widget_binding(kind, ch_name,item):
+    ch_number = str(search_ch_number(ch_name))
+    key = (kind, ch_number)
+    button_widget_map.setdefault(key,[]).append(item)
+    
+    
 with open(file_name, 'r') as file:
     for line in file:
         parts = line.strip().split(',')
@@ -63,25 +118,93 @@ with open(file_name, 'r') as file:
                     rp_sensors.append(sensors)
                     rp_s_nm += 1
                 sensors = value.strip('_')
-            elif 'HV' in value:
-                term = value.split('_')
-                pol = term[1]
-                if pol == 'P':
-                    hv_sensor = term[0]
-                    hv_sensors.append(hv_sensor)
             number_to_name[key] = value
 
 name_to_number = {v: k for k, v in number_to_name.items()}
 
-by_sensor_ramptask_running = [int_ramptask_value] *len(hv_sensors)
+# Only Tk callbacks read or modify this per-sensor registry.
+active_ramps = {}
+DEFAULT_HV_RAMP_UP_TARGET = '75'
+default_marks = set()
+marked_sensors = {}
+marked_lv_sides = {}
+marked_lv_buttons = []
+hv_target_labels = {}
 
-def hv_sensor_index(target_sensor):
-    if target_sensor in hv_sensors:
-        index = hv_sensors.index(target_sensor)
-        #by_sensor_ramptask_running[index] = True  # 対応する要素を1に更新
-    else:
-        print(f"{target_sensor} not found in hv_sensors list.")
-    return index
+
+marks_path = Path(__file__).resolve().with_name("checkbox_defaults.csv")
+
+
+def checkbox_vars(sensor):
+    return {"HV": marked_sensors[sensor],
+            "P": marked_lv_sides[sensor, "P"], "N": marked_lv_sides[sensor, "N"]}
+
+
+def checkbox_snapshot():
+    return {s: {field: int(var.get()) for field, var in checkbox_vars(s).items()}
+            for s in marked_sensors}
+
+
+def checkbox_command(args, apply=False):
+    snapshot = checkbox_snapshot()
+    if args == ["snapshot"]:
+        return dict(window=control_window, snapshot=snapshot)
+    if args not in (["check"], ["load"]):
+        raise ValueError("Expected checks check/load/save")
+    defaults = checkbox_csv.read_marks(marks_path, required=snapshot)
+    differences = []
+    for sensor, values in snapshot.items():
+        for field, value in values.items():
+            expected = int((sensor, field) in defaults)
+            if value != expected:
+                differences.append(dict(sensor=sensor, field=field, current=value, csv=expected))
+    state = "compared"
+    if args == ["load"]:
+        state = "preview"
+        if apply:
+            if active_ramps or lv_busy or remote_pending:
+                raise ValueError("Voltage operation pending or active. Checkboxes unchanged.")
+            for diff in differences:
+                checkbox_vars(diff["sensor"])[diff["field"]].set(diff["csv"])
+            state = "loaded"
+    return dict(window=control_window, modules=list(snapshot), state=state,
+                matches=not differences or state == "loaded", differences=differences)
+
+
+def checkbox_dialog(action):
+    title = "checkbox"
+    try:
+        if action == "save":
+            name = filedialog.asksaveasfilename(
+                parent=root, title=f"表示中のモジュールを保存 ({control_window})",
+                initialdir=str(marks_path.parent), defaultextension=".csv",
+                filetypes=[("CSV", "*.csv"), ("All files", "*")], confirmoverwrite=True)
+            if not name:
+                return
+            path = Path(name)
+            if control_window != "full" and path.resolve() == marks_path.resolve():
+                raise ValueError("分割画面から共通のDefault設定は上書きできません。別名で保存してください。")
+            checkbox_csv.save(path, checkbox_snapshot(), overwrite=True)
+            messagebox.showinfo(title, f"保存しました。\n{path}", parent=root)
+            return
+        result = checkbox_command([action], apply=True)
+        lines = [f"{d['sensor']} {d['field']}  {d['current']} → {d['csv']}"
+                 for d in result["differences"]]
+        if not lines:
+            text = "表示中の全項目が checkbox_defaults.csv と一致しています。"
+        elif action == "load":
+            text = "チェックを反映しました（変更前 → 変更後）。電源操作はありません。"
+        else:
+            text = "checkbox_defaults.csv との差分（現在 → CSV）"
+        messagebox.showinfo(title, "\n".join([text, *lines]), parent=root)
+    except (OSError, ValueError, csv.Error) as exc:
+        messagebox.showerror(title, str(exc), parent=root)
+
+
+def hv_target_text(sensor):
+    if sensor not in hv_target_labels:
+        hv_target_labels[sensor] = tk.StringVar(master=root, value=f"({DEFAULT_HV_RAMP_UP_TARGET} V)")
+    return hv_target_labels[sensor]
 
 def search_ch_number(search_value):
     search_value_str = str(search_value)
@@ -91,22 +214,8 @@ def search_ch_number(search_value):
     return ch_number
 
 def search_HVch_number(search_value):
-    search_value_str = str(search_value)
-    search_str_p = search_value_str +'_P_HV'
-    search_str_n = search_value_str +'_N_HV'
+    return name_to_number[f"{search_value}_P_HV"], name_to_number[f"{search_value}_N_HV"]
 
-    # 対応するキーを検索
-    if search_str_p in name_to_number:
-        p_HVch_number = name_to_number[search_str_p]
-    else:
-        print(f' {search_str_p} is nothing!')
-
-    if search_str_n in name_to_number:
-        n_HVch_number = name_to_number[search_str_n]
-    else:
-        print(f' {search_str_n} is nothing!')
-
-    return p_HVch_number,n_HVch_number
 
 def snmp_set(oid, var, ch_number):#var=str
     if oid == 'outputUserConfig' or oid == 'outputSwitch':
@@ -118,47 +227,50 @@ def snmp_set(oid, var, ch_number):#var=str
     print(output)
 
 
+def write_snmp_value(oid, ch_number, kind, value):
+    target = f'{oid}.{ch_number}'
+    try:
+        result = subprocess.run(
+            ['snmpset', '-v', '2c', '-m', '+WIENER-CRATE-MIB', '-c', 'guru',
+             ip, target, kind, value],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f'{target}: {type(exc).__name__}') from exc
+    if result.returncode:
+        raise RuntimeError(f'{target}: {result.stderr.strip() or "SNMP write failed"}')
+
+
 def snmp_hvset(voltage, ch_number):
+    switch = '1' if float(voltage) != 0 else '0'
+    for oid, kind, value in [('outputVoltage', 'F', voltage), ('outputSwitch', 'i', switch)]:
+        write_snmp_value(oid, ch_number, kind, value)
 
-    voltage_float = float(voltage)
-    if voltage_float != 0.0:
-        output = subprocess.run('snmpset -v 2c -m +WIENER-CRATE-MIB -c guru' +' '+ ip + ' outputVoltage.'+ch_number+' F '+voltage,shell=True, stdout = subprocess.PIPE)
-        output_on_off = subprocess.run('snmpset -v 2c -m +WIENER-CRATE-MIB -c guru' +' '+ ip + ' outputSwitch.'+ch_number+' i 1',shell=True, stdout = subprocess.PIPE)
-    else:
-        output = subprocess.run('snmpset -v 2c -m +WIENER-CRATE-MIB -c guru' +' '+ ip + ' outputVoltage.'+ch_number+' F '+voltage,shell=True, stdout = subprocess.PIPE)
-        output_on_off = subprocess.run('snmpset -v 2c -m +WIENER-CRATE-MIB -c guru' +' '+ ip + ' outputSwitch.'+ch_number+' i 0',shell=True, stdout = subprocess.PIPE)
 
-    print(ch_number)
-    print(output)
-    print(output_on_off)
+sample_info = {}
 
-def snmp_walk_all():
-    for obj in object_list:
-        result_command = subprocess.run('snmpwalk -v 2c -m +WIENER-CRATE-MIB -c guru ' + ip + ' ' + obj ,shell=True, stdout = subprocess.PIPE)
-        result = result_command.stdout.decode("utf8")
-        result_strs = result.splitlines()
 
-        for result_of_item in result_strs:
-            term = result_of_item.split()
-            term_ini = term[0].split('.')
-            ch_number = term_ini[-1]
+def accept_sample(sample):
+    global last_sample, sample_time, sample_info
+    with snmp_data_lock:
+        last_sample = sample["data"]
+        sample_time = sample["start"]
+        sample_info = sample
 
-            if obj != 'outputUserConfig' and obj != 'outputSwitch':
-                item_satus = term[-2]
-            elif obj == 'outputSwitch':
-                term_fin = list(term[-1])
-                item_satus = term_fin[-2]
-            else:
-                item_satus = term[-1]
 
-            all_snmp_walk_status[obj][ch_number]= item_satus
+def snmp_walk_all_worker():
+    import sts_voltage_ctl
+    directory = Path(sts_voltage_ctl.address(control_window)).parent
+    cache.follow(directory, ip, lambda: cache.collect(ip, object_list, number_to_name),
+                 accept_sample, lambda: snmp_thread_running, update_time)
 
-    root.after(update_time*1000, snmp_walk_all)
 
 def get_value_use_all(ch_name,oid_name):#strで入れてstrで返す。
     ch_number = str(search_ch_number(ch_name))
     item_status = 0
-    item_status_raw = all_snmp_walk_status.get(oid_name,{}).get(ch_number, '0')
+    item_status_raw = all_snmp_walk_status.get(oid_name, {}).get(ch_number)
+    if item_status_raw is None:
+        return '--'
 
     if oid_name != 'outputSwitch' and oid_name != 'outputUserConfig':
         item_status_raw_float = float(item_status_raw)
@@ -251,7 +363,8 @@ def userconfig_value(row,sens_name):
         button_bg = 'gray80'
     else :
         on_off_label = 'none'
-        button_bg = 'f"{window_height}"f"{window_height}"gray80'
+        #button_bg = 'f"{window_height}"f"{window_height}"gray80'
+        button_bg = 'gray80'
 
     return on_off_label,button_bg
 
@@ -279,6 +392,7 @@ def on_off_window(row,sens_name,oid):
     on_off_wd = tk.Toplevel(root)
     on_off_wd.title("Fix window")
     on_off_wd.geometry("300x80")
+    place_window_near_mouse(on_off_wd)
 
     if row == 1:
         ch_name = str(sens_name) + '_P2.5'
@@ -304,7 +418,7 @@ def on_off_window(row,sens_name,oid):
     bt_off = tk.Button(frame1, text='OFF', command=off_click, bg='gray80')
     bt_off.pack(side="left")
 
-    on_off_wd.mainloop()
+#    on_off_wd.mainloop()
 
 def on_off_device_wd(ch_name,oid):
     def on_click():
@@ -329,6 +443,7 @@ def on_off_device_wd(ch_name,oid):
     on_off_wd = tk.Toplevel(root)
     on_off_wd.title("Fix window")
     on_off_wd.geometry("300x80")
+    place_window_near_mouse(on_off_wd)
 
     if oid == 'outputSwitch':
         text_name = '【ON/OFF : '+ch_name+' LV】'
@@ -345,9 +460,52 @@ def on_off_device_wd(ch_name,oid):
     bt_off = tk.Button(frame1, text='OFF', command=off_click, bg='gray80')
     bt_off.pack(side="left")
 
-    on_off_wd.mainloop()
+#    on_off_wd.mainloop()
 
 #Low VOLTAGE#####################################################################################################################################################
+def toggle_max_tv_edit():
+    global max_tv_edit_enabled
+    max_tv_edit_enabled = not max_tv_edit_enabled
+    for label in max_tv_labels:
+        label.configure(cursor="hand2" if max_tv_edit_enabled else "")
+    max_tv_permission_button.configure(
+        text="MaxTV変更を無効にする（現在許可中・危険）" if max_tv_edit_enabled else "MaxTV変更許可（危険）",
+        bg="red" if max_tv_edit_enabled else "gray80",
+        fg="white" if max_tv_edit_enabled else "black",
+        activebackground="red" if max_tv_edit_enabled else "gray80",
+        activeforeground="white" if max_tv_edit_enabled else "black",
+    )
+
+
+def max_terminal_voltage_window(ch_name):
+    if not max_tv_edit_enabled:
+        return
+
+    ch_number = name_to_number.get(ch_name)
+    if ch_number is None:
+        messagebox.showerror("Set MaxTV", f"Unknown channel: {ch_name}", parent=root)
+        return
+
+    current_limit = get_value_use_all(ch_name, 'outputSupervisionMaxTerminalVoltage')
+    if current_limit == '--':
+        messagebox.showwarning("Set MaxTV", "MaxTV unavailable", parent=root)
+        return
+    voltage = simpledialog.askfloat(
+        "Set MaxTV",
+        f"{ch_name} ({ch_number})\nMax terminal voltage [V]:",
+        initialvalue=float(current_limit),
+        minvalue=0.0,
+        parent=root,
+    )
+    if voltage is None or not max_tv_edit_enabled:
+        return
+    if not math.isfinite(voltage):
+        messagebox.showerror("Set MaxTV", "Enter a finite voltage.", parent=root)
+        return
+
+    snmp_set('outputSupervisionMaxTerminalVoltage', str(voltage), ch_number)
+
+
 def device_lv_fix_wd(ch_name):
     def enter_button_click():
         voltage = voltage_set.get()
@@ -359,6 +517,7 @@ def device_lv_fix_wd(ch_name):
     fix_wd = tk.Toplevel(root)
     fix_wd.title("Fix window")
     fix_wd.geometry("300x110")
+    place_window_near_mouse(fix_wd)
 
     text_name = '【Set Voltage : '+ch_name+' LV】'
     la = tk.Label(fix_wd, text=text_name,font=14)
@@ -376,7 +535,7 @@ def device_lv_fix_wd(ch_name):
     bt = ttk.Button(fix_wd, text='ENTER', command=enter_button_click)
     bt.pack()
 
-    fix_wd.mainloop()
+#    fix_wd.mainloop()
 
 def lv_fix_window(row,sens_name):
     def enter_button_click():
@@ -389,6 +548,7 @@ def lv_fix_window(row,sens_name):
     fix_wd = tk.Toplevel(root)
     fix_wd.title("Fix window")
     fix_wd.geometry("300x110")
+    place_window_near_mouse(fix_wd)
 
     if row == 1:
         ch_name = str(sens_name) + '_P2.5'
@@ -416,20 +576,29 @@ def lv_fix_window(row,sens_name):
     bt = ttk.Button(fix_wd, text='ENTER', command=enter_button_click)
     bt.pack()
 
-    fix_wd.mainloop()
+#    fix_wd.mainloop()
 
 #High VOLTAGE###################################################################################################################################################
 def hv_fix_window(sens_name):
     def enter_button_click():
+        if sens_name in active_ramps:
+            messagebox.showwarning("HV Fix", f"{sens_name}: ramp in progress.", parent=fix_wd)
+            return
         voltage = voltage_set.get()
         p_HVch_number,n_HVch_number = search_HVch_number(sens_name)
-        snmp_hvset(voltage, p_HVch_number)
-        snmp_hvset(voltage, n_HVch_number)
+        try:
+            snmp_hvset(voltage, p_HVch_number)
+            snmp_hvset(voltage, n_HVch_number)
+        except (ValueError, RuntimeError) as exc:
+            messagebox.showerror("HV Fix", str(exc), parent=fix_wd)
+            return
+        hv_target_text(sens_name).set(f"({voltage.strip()} V)")
         fix_wd.destroy()
 
     fix_wd = tk.Toplevel(root)
     fix_wd.title("Fix window")
     fix_wd.geometry("300x160")
+    place_window_near_mouse(fix_wd)
 
 
     sens_name_str = str(sens_name)
@@ -454,178 +623,437 @@ def hv_fix_window(sens_name):
     bt = ttk.Button(fix_wd, text='ENTER', command=enter_button_click)
     bt.pack()
 
-    fix_wd.mainloop()
+#    fix_wd.mainloop()
 #RAMP############################################################################################################################################
 def click_close():
     pass
 
-def stop_task(sens_name):
-    global by_sensor_ramptask_running
+ramp_stop_windows = {}
 
-    ramp_task_run_index = hv_sensor_index(sens_name)
-    if by_sensor_ramptask_running[ramp_task_run_index]:
+
+def stop_task(sens_name):
+    if sens_name in active_ramps and sens_name not in ramp_stop_windows:
         stop_wd = tk.Toplevel(root)
+        ramp_stop_windows[sens_name] = stop_wd
         stop_wd.title("Fix window")
         stop_wd.geometry("400x150")
+        place_window_near_mouse(stop_wd)
         stop_wd.configure(bg="red")
         la = tk.Label(stop_wd, text='【Interrupt button pressed】\nDo not operate until \nthe next window appears!', font=30, fg="red",bg = 'yellow')
         la.pack(anchor='center',expand=1)
         stop_wd.protocol("WM_DELETE_WINDOW", click_close)
 
-        by_sensor_ramptask_running[ramp_task_run_index] = False
-        stop_wd.mainloop()
+        active_ramps[sens_name]()
 
-def snmpwalk_hv_current(ch):
-    result_command = subprocess.run('snmpwalk -Op +0.12 -v 2c -m +WIENER-CRATE-MIB -c guru ' + ip + ' outputMeasurementCurrent.'+ch,shell=True, stdout = subprocess.PIPE)
-    result_strs = result_command.stdout.decode("utf8")
-    term = result_strs.split()
-    current = term[-2]
-    current_float = float(current)*1000000
-    return current_float
+def graph_currents(p, n):
+    with snmp_data_lock:
+        if not cache.fresh(sample_time):
+            return None
+        values = last_sample.get(cache.CURRENT, {})
+        if p not in values or n not in values:
+            return None
+        return sample_time, float(values[p]) * 1e6, float(values[n]) * 1e6
 
-def get_hv_currents(p_HVch_number, n_HVch_number):
-    current_p = snmpwalk_hv_current(p_HVch_number)
-    current_n = snmpwalk_hv_current(n_HVch_number)
-    return current_p, current_n
 
-def update_graph(sens_name, p_HVch_number, n_HVch_number, p_side_currents, n_side_currents, canvas, fig, ax):
-    if not graph_update_running_graph:
-        return
-    current_p, current_n = get_hv_currents(p_HVch_number, n_HVch_number)
-    p_side_currents.append(current_p)
-    n_side_currents.append(current_n)
-
-    p_side_currents = p_side_currents[-30:]
-    n_side_currents = n_side_currents[-30:]
-
-    ax.clear()
-    ax.axhline(y=0, color='gray', linestyle='--')
-    ax.plot(p_side_currents, label='P-side Current')
-    ax.plot(n_side_currents, label='N-side Current')
-
-    # 図全体のレイアウトを調整（ここではサンプルとしてのみ示す）
-    fig.subplots_adjust(right=0.85)
-
-    # Y軸の最大値と最小値を設定
-    all_currents = p_side_currents + n_side_currents  # 両方のリストを結合
-    if all_currents:  # リストが空でない場合にのみ計算
-        max_current = max(all_currents)
-        min_current = min(all_currents)
-        margin = (max_current - min_current) * 0.1  # 上下に少し余裕を持たせる
-        ax.set_ylim(min_current - margin, max_current + margin)
-
-    ax.set_xlabel('Time [s]')
-    ax.set_ylabel('Current [µA]')
-
-    fig.text(0.5, 0.93, f'{sens_name}_HV', ha='center', transform=fig.transFigure, fontsize=12, color='green')
-
-    if p_side_currents:
-        ax.text(len(p_side_currents) - 1, p_side_currents[-1], f'{p_side_currents[-1]:.2f}', color='blue')
-    if n_side_currents:
-        ax.text(len(n_side_currents) - 1, n_side_currents[-1], f'{n_side_currents[-1]:.2f}', color='orange')
-
-    ax.legend(loc='upper left', bbox_to_anchor=(1, 1))
-    canvas.draw()
-    root.after(1000, lambda: update_graph(sens_name, p_HVch_number, n_HVch_number, p_side_currents, n_side_currents, canvas, fig, ax))
-
-def stop_graph_update():
-    global graph_update_running_graph
-    graph_update_running_graph = False
-
-def hv_current_graph(sens_name):
-    global graph_update_running_graph
-    graph_update_running_graph = True
-
+def hv_current_graph(sens_name, stop_ramp=None):
     p_HVch_number, n_HVch_number = search_HVch_number(sens_name)
     graph_wd = tk.Toplevel(root)
     graph_wd.title("HV_Current_Graph")
-    graph_wd.geometry("1200x530")
+    graph_wd.geometry("1200x560")
 
     p_side_currents = []
     n_side_currents = []
+    stopped = threading.Event()
+    samples = []
+    after_id = None
 
     fig = Figure(figsize=(15, 5), dpi=100)
     ax = fig.add_subplot(111)
+    fig.text(0.5, 0.93, f'{sens_name}_HV', ha='center', transform=fig.transFigure, fontsize=12, color='green')
+    fig.subplots_adjust(right=0.85)
+    ax.set_xlim(0, 30)
+    ax.set_xlabel('Time relative to latest sample [s]')
+    ax.set_ylabel('Current [µA]')
+    ax.axhline(y=0, color='gray', linestyle='--')
+    p_line, = ax.plot([], [], label='P-side Current')
+    n_line, = ax.plot([], [], label='N-side Current')
+    p_label = ax.text(0, 0, '', color='blue')
+    n_label = ax.text(0, 0, '', color='orange')
+    ax.legend(loc='upper left', bbox_to_anchor=(1, 1))
     canvas = FigureCanvasTkAgg(fig, master=graph_wd)
     widget = canvas.get_tk_widget()
-    widget.pack()
+    graph_wd.grid_rowconfigure(0, weight=1)
+    graph_wd.grid_columnconfigure(0, weight=1)
+    widget.grid(row=0, column=0, sticky="nsew")
+    status_label = tk.Label(graph_wd, text="Reading current...")
+    status_label.grid(row=1, column=0)
 
-     # 中断ボタンの追加
-    stop_button = tk.Button(graph_wd, text="Stop", command=stop_graph_update)
-    stop_button.pack()
+    def update_graph(last, current_p, current_n):
+        samples.append(last)
+        p_side_currents.append(current_p)
+        n_side_currents.append(current_n)
+        while samples[0] < last - 30:
+            samples.pop(0)
+            p_side_currents.pop(0)
+            n_side_currents.pop(0)
+        ax.set_xlim(last - 30, last)
+        ax.xaxis.set_major_formatter(lambda x, pos: f"{x - last:.0f}")
+        p_line.set_data(samples, p_side_currents)
+        n_line.set_data(samples, n_side_currents)
+        p_label.set_position((last, current_p))
+        p_label.set_text(f'{current_p:.2f}')
+        n_label.set_position((last, current_n))
+        n_label.set_text(f'{current_n:.2f}')
 
-    update_graph(sens_name, p_HVch_number, n_HVch_number, p_side_currents, n_side_currents, canvas, fig, ax)
+        low = min(min(p_side_currents), min(n_side_currents))
+        high = max(max(p_side_currents), max(n_side_currents))
+        margin = (high - low) * 0.1 if high != low else (abs(low) or 1) * 0.05
+        limits = (low - margin, high + margin)
+        if ax.get_ylim() != limits:
+            ax.set_ylim(*limits)
+        canvas.draw_idle()
 
-    graph_wd.mainloop()
+    def stop_update():
+        nonlocal after_id
+        stopped.set()
+        if after_id is not None:
+            root.after_cancel(after_id)
+            after_id = None
+
+    def close_graph():
+        stop_update()
+        graph_wd.destroy()
+
+    def on_destroy(event):
+        if event.widget == graph_wd:
+            stop_update()
+
+    def refresh():
+        nonlocal after_id
+        if stopped.is_set():
+            return
+        point = graph_currents(p_HVch_number, n_HVch_number)
+        if point is None:
+            status_label.configure(text="Current missing or stale", fg="red")
+        elif not samples or point[0] != samples[-1]:
+            status_label.configure(text="")
+            update_graph(*point)
+        after_id = root.after(250, refresh)
+
+    graph_wd.protocol("WM_DELETE_WINDOW", close_graph)
+    graph_wd.bind("<Destroy>", on_destroy, add="+")
+    controls = ttk.Frame(graph_wd, name="controls")
+    controls.grid(row=2, column=0, pady=4)
+    if stop_ramp is None:
+        stop_button = tk.Button(controls, text="Stop Plot", command=stop_update)
+    else:
+        stop_button = tk.Button(controls, text="Stop Ramp", command=stop_ramp)
+    stop_button.pack(side="left")
+
+    refresh()
+    return graph_wd
+
 #######################################################
+RAMP_COMPLETION_DELAY_MS = 5000
 
-def rampup(sens_name, time_int, voltage_int, vol_from, vol_to):
-    p_HVch_number, n_HVch_number = search_HVch_number(sens_name)
-    volt_int = float(voltage_int)
-    tim_after = float(time_int) * 1000  # 秒からミリ秒に変換
-    voltage_from = float(vol_from)
-    voltage_to = float(vol_to)
-    start_voltage = voltage_from+volt_int
 
-    def ramp_up():
-        global by_sensor_ramptask_running
-        nonlocal start_voltage
-        volt_str = str(start_voltage)
-        ramp_task_run_index = hv_sensor_index(sens_name)
+# Track the actual OK buttons, not just the last ramp result per sensor.
+# A previous graph may still be open when another ramp starts.
+plot_buttons = {}
 
-        if by_sensor_ramptask_running[ramp_task_run_index]:  # ramp_task_run が True の場合のみ実行
-            if start_voltage < voltage_to:
-                root.after(int(tim_after), ramp_up)
-                snmp_hvset(volt_str, p_HVch_number)
-                snmp_hvset(volt_str, n_HVch_number)
-                start_voltage += volt_int
-            else:
-                snmp_hvset(vol_to, p_HVch_number)
-                snmp_hvset(vol_to, n_HVch_number)
-                by_sensor_ramptask_running[ramp_task_run_index] = False
-                def enter_click():
-                    for window in root.winfo_children():
-                        if window.winfo_class() == "Toplevel":
-                            window.destroy()
-                res_wd = tk.Toplevel(root)
-                res_wd.title("confirmation")
-                res_wd.geometry("300x100")
-                res_wd.configure(bg="deep sky blue")
-                la = tk.Label(res_wd, text='RampUp is complete!', font=20, bg='deep sky blue')
-                la.pack(anchor='center', expand=1)
-                bt = ttk.Button(res_wd, text='OK', command=enter_click)
-                bt.pack()
-                res_wd.mainloop()
+
+def register_plot_ok(sensor, outcome, parent, dismiss, **layout):
+    button = ttk.Button(parent, text="OK", command=dismiss)
+    button.pack(**layout)
+    plot_buttons[button] = dict(module=str(sensor), result=outcome)
+    button.bind("<Destroy>", lambda event: plot_buttons.pop(button, None), add="+")
+
+
+def plot_command(args, apply):
+    if len(args) != 3 or args[1] != "close":
+        raise ValueError("Expected plot close all or plot close MODULE")
+    module = args[2]
+    if module != "all" and module not in marked_sensors:
+        raise ValueError(f"Unknown module in window {control_window}: {module}")
+    targets = [(button, info) for button, info in plot_buttons.items()
+               if module == "all" or info["module"] == module]
+    response = dict(window=control_window, targets=[info for _, info in targets],
+                    active_ramps=[m for m in active_ramps if module in ("all", m)])
+    if not apply:
+        return dict(state="preview", **response)
+    for button, _ in targets:
+        button.invoke()
+    closed = sum(button not in plot_buttons for button, _ in targets)
+    if closed != len(targets):
+        return dict(error="Some plot dialogs remain open", closed=closed, **response)
+    return dict(state="closed" if closed else "nothing_to_close", closed=closed, **response)
+
+
+def show_ramp_completion(sensor, graph_window, message):
+    if graph_window is None or not graph_window.winfo_exists():
+        return
+    controls = graph_window.nametowidget("controls")
+    ttk.Label(controls, text=message).pack(side="left", padx=6)
+    register_plot_ok(sensor, "completed", controls, graph_window.destroy, side="left")
+
+
+def show_ramp_result(sensor, message, close_graph):
+    stop_window = ramp_stop_windows.pop(sensor, None)
+    dialog = tk.Toplevel(root)
+    dialog.title(f"{sensor} HV")
+    dialog.geometry("300x100")
+    dialog.configure(bg="deep sky blue")
+
+    def dismiss():
+        close_graph()
+        if stop_window is not None and stop_window.winfo_exists():
+            stop_window.destroy()
+        dialog.destroy()
+
+    tk.Label(dialog, text=message, font=20, bg="deep sky blue").pack(anchor="center", expand=True)
+    register_plot_ok(sensor, "interrupted", dialog, dismiss)
+    dialog.protocol("WM_DELETE_WINDOW", dismiss)
+
+
+def write_ramp_step(channels, voltage, results):
+    try:
+        for side, channel in zip(("P", "N"), channels):
+            snmp_hvset(voltage, channel)
+    except Exception as exc:
+        results.put(f"{side} ({channel}), {voltage} V: {exc}")
+    else:
+        results.put(None)
+
+
+def start_ramp(sensor, direction, time_int, voltage_int, vol_from, vol_to):
+    if sensor in active_ramps:
+        messagebox.showwarning(direction, f"{sensor}: ramp already in progress.", parent=root)
+        return False
+    try:
+        interval, step, voltage, target = map(float, (time_int, voltage_int, vol_from, vol_to))
+        if not all(map(math.isfinite, (interval, step, voltage, target))) or interval < 0 or step <= 0:
+            raise ValueError("Enter a positive voltage step and a non-negative time interval.")
+        channels = search_HVch_number(sensor)
+    except (ValueError, KeyError) as exc:
+        messagebox.showerror(direction, str(exc), parent=root)
+        return False
+
+    increasing = direction == "RampUp"
+    results = queue.Queue(maxsize=1)
+    interrupted = False
+    next_step_id = None
+
+    def close_graph():
+        if graph.winfo_exists():
+            graph.destroy()
+
+    def finish_interruption():
+        del active_ramps[sensor]
+        ramp_results[sensor] = "interrupted"
+        show_ramp_result(sensor, f"{direction} successfully interrupted", close_graph)
+
+    def interrupt():
+        nonlocal interrupted
+        interrupted = True
+        if next_step_id is not None:
+            root.after_cancel(next_step_id)
+            finish_interruption()
+        # During a write, finish the current P/N step before releasing the sensor.
+
+    def poll_step(started):
+        nonlocal next_step_id
+        try:
+            error = results.get_nowait()
+        except queue.Empty:
+            root.after(50, poll_step, started)
+            return
+        if error is not None:
+            del active_ramps[sensor]
+            ramp_results[sensor] = error
+            stop_window = ramp_stop_windows.pop(sensor, None)
+            if stop_window is not None:
+                stop_window.destroy()
+            messagebox.showerror(f"{sensor} {direction}", error, parent=root)
+        elif interrupted:
+            finish_interruption()
+        elif voltage == target:
+            del active_ramps[sensor]
+            ramp_results[sensor] = "writes complete"
+            root.after(RAMP_COMPLETION_DELAY_MS, lambda: show_ramp_completion(sensor, graph, f"{direction} is complete!"))
         else:
-            by_sensor_ramptask_running[ramp_task_run_index] = False
-            def enter_click():
-                for window in root.winfo_children():
-                    if window.winfo_class() == "Toplevel":
-                        window.destroy()
-            res_wd = tk.Toplevel(root)
-            res_wd.title("confirmation")
-            res_wd.geometry("300x100")
-            res_wd.configure(bg="deep sky blue")
-            la = tk.Label(res_wd, text='RampUp successfully interrupted', font=20, bg='deep sky blue')
-            la.pack(anchor='center', expand=1)
-            bt = ttk.Button(res_wd, text='OK', command=enter_click)
-            bt.pack()
-            res_wd.mainloop()
+            delay = max(0, interval - (time.monotonic() - started))
+            next_step_id = root.after(math.ceil(delay * 1000), begin_step)
 
-    ramp_up()
+    def begin_step():
+        nonlocal voltage, next_step_id
+        next_step_id = None
+        voltage = min(voltage + step, target) if increasing else max(voltage - step, target)
+        started = time.monotonic()
+        worker = threading.Thread(target=write_ramp_step, args=(channels, str(voltage), results), daemon=False)
+        try:
+            worker.start()
+        except RuntimeError as exc:
+            results.put(str(exc))
+        root.after(50, poll_step, started)
+
+    def stop_from_plot():
+        # A completed plot may still be open when this sensor starts a new ramp.
+        if active_ramps.get(sensor) is interrupt:
+            stop_task(sensor)
+
+    graph = hv_current_graph(sensor, stop_ramp=stop_from_plot)
+    hv_target_text(sensor).set(f"({str(vol_to).strip()} V)")
+    ramp_results.pop(sensor, None)
+    active_ramps[sensor] = interrupt
+    begin_step()
+    return True
+
+
+def stop_marked_ramps():
+    for sensor, marked in marked_sensors.items():
+        if marked.get() and sensor in active_ramps:
+            stop_task(sensor)
+
+
+def confirm_marked_operation(title, warning):
+    dialog = tk.Toplevel(root)
+    dialog.title(title)
+    dialog.transient(root)
+    tk.Label(dialog, text=warning, fg="red", wraplength=460).pack(padx=20, pady=12)
+    buttons = ttk.Frame(dialog)
+    buttons.pack(pady=(0, 12))
+    confirmed = False
+
+    def confirm():
+        nonlocal confirmed
+        confirmed = True
+        dialog.destroy()
+
+    ttk.Button(buttons, text="Yes", command=confirm).pack(side="left", padx=5)
+    no = ttk.Button(buttons, text="No", command=dialog.destroy)
+    no.pack(side="left", padx=5)
+    dialog.bind("<Escape>", lambda event: dialog.destroy())
+    dialog.grab_set()
+    no.focus_set()
+    root.wait_window(dialog)
+    return confirmed
+
+
+def switch_marked_lv(enabled, confirmed_targets=None):
+    global lv_busy, lv_result
+    selected = confirmed_targets if confirmed_targets is not None else [
+        key for key, mark in marked_lv_sides.items() if mark.get()]
+    if not selected:
+        messagebox.showinfo("LV", "Mark at least one P or N side first.", parent=root)
+        return
+
+    targets = []
+    for sensor, side in selected:
+        first_row = 1 if side == "P" else 3
+        for row, rail in ((first_row, "1.8V"), (first_row + 1, "1.2V")):
+            channel = name_to_number.get(sensor_row_to_ch_name(row, sensor))
+            if channel is None:
+                messagebox.showerror("LV", f"Missing channel: {sensor} {side} {rail}", parent=root)
+                return
+            targets.append((f"{sensor} {side} {rail}", channel))
+
+    action = "ON" if enabled else "OFF"
+    sides = ", ".join(f"{sensor} {side}" for sensor, side in selected)
+    warning = (f"Switch both 1.8V and 1.2V {action} for the following sides?\n"
+               f"{sides}\nAre you sure you want to proceed?")
+    if confirmed_targets is None and not confirm_marked_operation(f"Confirm marked LV {action}", warning):
+        return
+    if lv_busy:
+        raise RuntimeError("LV busy")
+    lv_busy = True
+    lv_result = None
+
+    results = queue.Queue(maxsize=1)
+
+    def write_switches():
+        for index, (label, channel) in enumerate(targets):
+            try:
+                write_snmp_value("outputSwitch", channel, "i", "1" if enabled else "0")
+            except Exception as exc:
+                results.put(f"{label}: {exc}\n{index}/{len(targets)} writes succeeded. Remaining writes stopped.")
+                return
+        results.put(None)
+
+    def poll():
+        global lv_busy, lv_result
+        try:
+            error = results.get_nowait()
+        except queue.Empty:
+            root.after(50, poll)
+            return
+        lv_busy = False
+        lv_result = error or "writes complete"
+        for button in marked_lv_buttons:
+            button.state(["!disabled"])
+        if error:
+            messagebox.showerror(f"LV {action}", error, parent=root)
+
+    for button in marked_lv_buttons:
+        button.state(["disabled"])
+    try:
+        threading.Thread(target=write_switches, daemon=False).start()
+    except RuntimeError as exc:
+        results.put(str(exc))
+    root.after(50, poll)
+
+
+def ramp_marked_sensors(direction):
+    sensors = [sensor for sensor, mark in marked_sensors.items() if mark.get()]
+    if not sensors:
+        messagebox.showinfo(direction, "Mark at least one sensor first.", parent=root)
+        return
+
+    up = direction == "RampUp"
+    target = float(DEFAULT_HV_RAMP_UP_TARGET) if up else 0.0
+    interval, step = (15, 5) if up else (10, 10)
+    action = "up" if up else "down"
+    warning = (f"Ramp {action} all marked HV to {target:g} V?\n"
+               f"Sensors: {', '.join(map(str, sensors))}\n"
+               f"{step} V per step, every {interval} s.\nAre you sure you want to proceed?")
+    if not confirm_marked_operation("Confirm marked HV", warning):
+        return
+
+    # Check all selected channels before launching the first ramp.
+    starts = {}
+    with snmp_data_lock:
+        setpoints = last_sample.get("outputVoltage", {}) if cache.fresh(sample_time) else {}
+    for sensor in sensors:
+        if sensor in active_ramps:
+            messagebox.showwarning(direction, f"{sensor}: ramp already in progress.", parent=root)
+            return
+        try:
+            p, n = search_HVch_number(sensor)
+            vp, vn = float(setpoints[p]), float(setpoints[n])
+        except (KeyError, ValueError, TypeError):
+            messagebox.showwarning(direction, f"{sensor}: HV setpoint unavailable.", parent=root)
+            return
+        if not math.isfinite(vp) or not math.isfinite(vn) or vp != vn:
+            messagebox.showwarning(direction, f"{sensor}: check P/N setpoints before starting.", parent=root)
+            return
+        if (up and vp > target) or (not up and vp < target):
+            messagebox.showwarning(direction, f"{sensor}: {vp:g} V is outside the requested ramp direction.", parent=root)
+            return
+        if vp != target:
+            starts[sensor] = vp
+
+    if not starts:
+        messagebox.showinfo(direction, "All marked HV setpoints are already at the target.", parent=root)
+        return
+    for sensor, start in starts.items():
+        if not start_ramp(sensor, direction, interval, step, start, target):
+            break
+
 
 def rampup_window(sens_name):
     def enter_button_click():
-        global by_sensor_ramptask_running
-        ramp_task_run_index = hv_sensor_index(sens_name)
-        by_sensor_ramptask_running[ramp_task_run_index] = True
-        ti_int = time_interval.get()
-        vol_int = voltage_interval.get()
-        vol_from = voltage_from.get()
-        vol_to = voltage_to.get()
-        ramp_wd.destroy()
-        rampup(sens_name, ti_int, vol_int, vol_from, vol_to)
-        hv_current_graph(sens_name)
+        if start_ramp(sens_name, "RampUp", time_interval.get(), voltage_interval.get(),
+                      voltage_from.get(), voltage_to.get()):
+            ramp_wd.destroy()
 
     ramp_wd = tk.Toplevel(root)
     ramp_wd.title("RampUp window")
@@ -669,82 +1097,21 @@ def rampup_window(sens_name):
     label_from.pack(side="left")
 
     voltage_to = tk.Entry(frame3,justify="center",width=8)
-    voltage_to.insert(0, '75')
+    voltage_to.insert(0, DEFAULT_HV_RAMP_UP_TARGET)
     voltage_to.pack(side="left")
 
 
     bt = ttk.Button(ramp_wd, text='ENTER', command=enter_button_click)
     bt.pack()
 
-    ramp_wd.mainloop()
+#    ramp_wd.mainloop()
 
 #---DOWN---------------------------------------------------------------------
-def rampdown(sens_name_dn, time_int_dn, voltage_int_dn, vol_from_dn, vol_to_dn):
-    p_HVch_number_dn, n_HVch_number_dn = search_HVch_number(sens_name_dn)
-    volt_int_dn = float(voltage_int_dn)
-    tim_after_dn = float(time_int_dn) * 1000  # 秒からミリ秒に変換
-    voltage_from_dn = float(vol_from_dn)
-    voltage_to_dn = float(vol_to_dn)
-    start_voltage_dn = voltage_from_dn-volt_int_dn
-
-    def ramp_down():
-        global by_sensor_ramptask_running
-        nonlocal start_voltage_dn
-        volt_str_dn = str(start_voltage_dn)
-        ramp_task_run_index = hv_sensor_index(sens_name_dn)
-
-        if by_sensor_ramptask_running[ramp_task_run_index]:
-            if start_voltage_dn > voltage_to_dn:
-                root.after(int(tim_after_dn), ramp_down)
-                snmp_hvset(volt_str_dn, p_HVch_number_dn)
-                snmp_hvset(volt_str_dn, n_HVch_number_dn)
-                start_voltage_dn -= volt_int_dn
-            else:
-                snmp_hvset(vol_to_dn, p_HVch_number_dn)
-                snmp_hvset(vol_to_dn, n_HVch_number_dn)
-                by_sensor_ramptask_running[ramp_task_run_index] = False
-                def enter_click():
-                    for window in root.winfo_children():
-                        if window.winfo_class() == "Toplevel":
-                            window.destroy()
-                res_wd = tk.Toplevel(root)
-                res_wd.title("comfirm")
-                res_wd.geometry("300x100")
-                res_wd.configure(bg="deep sky blue")
-                la = tk.Label(res_wd, text='RampDown is complete!', font=20, bg='deep sky blue')
-                la.pack(anchor='center',expand=1)
-                bt = ttk.Button(res_wd, text='OK', command=enter_click)
-                bt.pack()
-                res_wd.mainloop()
-        else:
-            by_sensor_ramptask_running[ramp_task_run_index] = False
-            def enter_click():
-                for window in root.winfo_children():
-                    if window.winfo_class() == "Toplevel":
-                        window.destroy()
-            res_wd = tk.Toplevel(root)
-            res_wd.title("comfirm")
-            res_wd.geometry("300x100")
-            res_wd.configure(bg="deep sky blue")
-            la = tk.Label(res_wd, text='RampDown successfully interrupted', font=20, bg='deep sky blue')
-            la.pack(anchor='center',expand=1)
-            bt = ttk.Button(res_wd, text='OK', command=enter_click)
-            bt.pack()
-            res_wd.mainloop()
-    ramp_down()
-
 def rampdown_window(sens_name):
     def enter_button_click():
-        global by_sensor_ramptask_running
-        ramp_task_run_index = hv_sensor_index(sens_name)
-        by_sensor_ramptask_running[ramp_task_run_index] = True
-        ti_int = time_interval.get()
-        vol_int = voltage_interval.get()
-        vol_from = voltage_from.get()
-        vol_to = voltage_to.get()
-        ramp_wd.destroy()
-        rampdown(sens_name, ti_int, vol_int, vol_from, vol_to)
-        hv_current_graph(sens_name)
+        if start_ramp(sens_name, "RampDown", time_interval.get(), voltage_interval.get(),
+                      voltage_from.get(), voltage_to.get()):
+            ramp_wd.destroy()
 
     ramp_wd = tk.Toplevel(root)
     ramp_wd.title("RampDown window")
@@ -794,20 +1161,18 @@ def rampdown_window(sens_name):
     bt = ttk.Button(ramp_wd, text='ENTER', command=enter_button_click)
     bt.pack()
 
-    ramp_wd.mainloop()
+#    ramp_wd.mainloop()
 
 #UPDATE#########################################################################################################################################
-def update_text(label,row,sens_name,oid):
-    global by_sensor_ramptask_running
+def sensor_display(row, sens_name, oid):
     current_text = gui_value(row,sens_name,oid)
     try:
         float_current_text = float(current_text)
-    except:
-        print("error")
+    except ValueError:
+        return "--", "orange"
     if row == 6 or row ==7:
         if abs(float_current_text) !=0 and oid == 'outputMeasurementSenseVoltage':
-            ramp_task_run_index = hv_sensor_index(sens_name)
-            if by_sensor_ramptask_running[ramp_task_run_index]:
+            if sens_name in active_ramps:
                 bg_onoff = 'yellow'
             elif abs(float_current_text) > 1.5:
                 bg_onoff = 'green'
@@ -816,39 +1181,167 @@ def update_text(label,row,sens_name,oid):
         else:
             bg_onoff = 'gray90'
     elif oid == 'outputMeasurementTerminalVoltage':
-        if float_current_text > float(gui_value(row,sens_name,'outputSupervisionMaxTerminalVoltage'))-0.1 and abs(float_current_text) > 0.1:
+        limit = gui_value(row, sens_name, cache.LIMIT)
+        if limit == "--":
+            return current_text, "orange"
+        if float_current_text > float(limit)-0.1 and abs(float_current_text) > 0.1:
             bg_onoff = 'yellow'
         else:
             bg_onoff = 'gray90'
     else:
         bg_onoff = 'gray90'
-    label.config(text=current_text, bg=bg_onoff)
-    root.after(update_time*1000, lambda: update_text(label,row,sens_name,oid))
+
+    return current_text, bg_onoff
+
+
+def update_text(label,row,sens_name,oid):
+    current_text, bg_onoff = sensor_display(row, sens_name, oid)
+    old_text = getattr(label, "_last_text", None)
+    old_bg = getattr(label, "_last_bg", None)
+
+    if old_text != current_text or old_bg != bg_onoff:
+        label.config(text=current_text, bg=bg_onoff)
+        label._last_text = current_text
+        label._last_bg = bg_onoff
+#    root.after(update_time*1000, lambda: update_text(label,row,sens_name,oid))
 
 def update_device_text(label,ch_name,oid):
     current_text = get_value_use_all(ch_name,oid)
-    label.config(text=current_text)
-    root.after(update_time*1000, lambda: update_device_text(label,ch_name,oid))
+    old_text = getattr(label, "_last_text", None)
+    if old_text != current_text:
+        label.config(text=current_text)
+        label._last_text = current_text
+#    root.after(update_time*1000, lambda: update_device_text(label,ch_name,oid))
 
 def update_on_off_button(button,row,sens_name):
     current_txt, current_bg = on_off_value(row,sens_name)
-    button.config(text=current_txt ,bg=current_bg)
-    root.after(update_time*1000, lambda: update_on_off_button(button,row,sens_name))
+    old_text = getattr(button, "_last_text", None)
+    old_bg = getattr(button, "_last_bg", None)
+
+    if old_text != current_txt or old_bg != current_bg:
+        button.config(text=current_txt ,bg=current_bg)
+        button._last_text = current_txt
+        button._last_bg = current_bg
+#    root.after(update_time*1000, lambda: update_on_off_button(button,row,sens_name))
 
 def update_on_off_device_button(button,ch_name):
     current_txt, current_bg = on_off_device_value(ch_name)
     button.config(text=current_txt ,bg=current_bg)
-    root.after(update_time*1000, lambda: update_on_off_device_button(button,ch_name))
+#    root.after(update_time*1000, lambda: update_on_off_device_button(button,ch_name))
 
 def update_userconfig_button(button,row,sens_name):
     current_txt, current_bg = userconfig_value(row,sens_name)
     button.config(text=current_txt ,bg=current_bg)
-    root.after(update_time*1000, lambda: update_userconfig_button(button,row,sens_name))
+#    root.after(update_time*1000, lambda: update_userconfig_button(button,row,sens_name))
 
 def update_userconfig_device_button(button,ch_name):
     current_txt, current_bg = userconfig_device_value(ch_name)
     button.config(text=current_txt ,bg=current_bg)
-    root.after(update_time*1000, lambda: update_userconfig_device_button(button,ch_name))
+#    root.after(update_time*1000, lambda: update_userconfig_device_button(button,ch_name))
+
+def update_all_widgets():
+    for item in text_update_items:
+        kind = item[0]
+
+        if kind == 'sensor':
+            _, label, row, sens_name, oid = item
+            update_text(label, row, sens_name, oid)
+
+        elif kind == 'device':
+            _, label, ch_name, oid = item
+            update_device_text(label, ch_name, oid)
+
+    for item in button_update_items:
+        kind = item[0]
+
+        if kind == 'onoff_sensor':
+            _, button, row, sens_name = item
+            update_on_off_button(button, row, sens_name)
+
+        elif kind == 'onoff_device':
+            _, button, ch_name = item
+            update_on_off_device_button(button, ch_name)
+
+        elif kind == 'userconfig_sensor':
+            _, button, row, sens_name = item
+            update_userconfig_button(button, row, sens_name)
+
+        elif kind == 'userconfig_device':
+            _, button, ch_name = item
+            update_userconfig_device_button(button, ch_name)
+
+    root.after(update_time*1000, update_all_widgets)
+
+def process_changed_widgets():
+    global display_sample, all_snmp_walk_status
+    with snmp_data_lock:
+        valid = cache.fresh(sample_time)
+        stamp = (sample_time, valid)
+        data = last_sample if valid else {}
+        info = sample_info
+    local_changed = set()
+    if stamp != display_sample:
+        display_sample = stamp
+        for oid in object_list:
+            old, new = all_snmp_walk_status.get(oid, {}), data.get(oid, {})
+            for ch in old.keys() | new.keys():
+                if old.get(ch) != new.get(ch):
+                    local_changed.add((oid, ch))
+                    if oid == cache.LIMIT:
+                        local_changed.add(("outputMeasurementTerminalVoltage", ch))
+        all_snmp_walk_status = data
+        issues = list(dict.fromkeys([*info.get("errors", {}), *info.get("missing", {})]))
+        if not valid:
+            sample_label.config(text="SNMP: stale" if info else "SNMP: waiting", fg="red")
+        else:
+            clock = time.strftime("%H:%M:%S", time.localtime(info["timestamp"]))
+            sample_label.config(text="SNMP " + clock + ("  incomplete" if issues else ""),
+                                fg="red" if issues else "darkgreen")
+
+    for oid, ch_number in local_changed:
+        # text widgets
+        for item in text_widget_map.get((oid, ch_number), []):
+            kind = item[0]
+
+            if kind == 'sensor':
+                _, label, row, sens_name = item
+                update_text(label, row, sens_name, oid)
+
+            elif kind == 'measurement':
+                _, canvas, row, col = item
+                canvas.refresh(row, col)
+
+            elif kind == 'device':
+                _, label, ch_name = item
+                update_device_text(label, ch_name, oid)
+
+        # buttons
+        if oid == 'outputSwitch':
+            for item in button_widget_map.get(('outputSwitch', ch_number), []):
+                kind = item[0]
+
+                if kind == 'onoff_sensor':
+                    _, button, row, sens_name = item
+                    update_on_off_button(button, row, sens_name)
+
+                elif kind == 'onoff_device':
+                    _, button, ch_name = item
+                    update_on_off_device_button(button, ch_name)
+
+        elif oid == 'outputUserConfig':
+            for item in button_widget_map.get(('outputUserConfig', ch_number), []):
+                kind = item[0]
+
+                if kind == 'userconfig_sensor':
+                    _, button, row, sens_name = item
+                    update_userconfig_button(button, row, sens_name)
+
+                elif kind == 'userconfig_device':
+                    _, button, ch_name = item
+                    update_userconfig_device_button(button, ch_name)
+
+    root.after(100, process_changed_widgets)
+
 
 def update_time_fun():
     current_datetime = datetime.now()
@@ -859,34 +1352,104 @@ def update_time_fun():
     root.after(1000, update_time_fun)
 
 #CREAT FRAME##################################################################################################################################################
+class SensorMeasurements(tk.Canvas):
+    oids = (
+        "outputMeasurementTerminalVoltage",
+        "outputMeasurementSenseVoltage",
+        "outputMeasurementCurrent",
+    )
+
+    def __init__(self, frame, rows, sens_name):
+        self.table_font = font.nametofont("TkDefaultFont")
+        headers = ("TVmeas [V]", "Vmeas [V]", "Imeas [A]")
+        hv_headers = (*headers[:2], "Imeas [uA]")
+        self.widths = [self.table_font.measure(title) + 6 for title in hv_headers]
+        super().__init__(frame, width=sum(self.widths), height=1,
+                         highlightthickness=0, borderwidth=0, takefocus=0)
+        self.sens_name = sens_name
+        self.cells = {}
+        self.displayed = {}
+        self.grid(row=0, column=6, rowspan=rows, columnspan=3, sticky="nsew")
+        for row in range(rows):
+            frame.grid_rowconfigure(row, minsize=self.table_font.metrics("linespace") + 4)
+            header = row in (0, 5)
+            for col, oid in enumerate(self.oids):
+                title = (hv_headers if row == 5 else headers)[col] if header else ""
+                box = self.create_rectangle(0, 0, 0, 0, outline="black",
+                                            fill="gray70" if header else "gray90")
+                text = self.create_text(0, 0, text=title, font=self.table_font)
+                self.cells[row, col] = box, text
+                if not header:
+                    channel = sensor_row_to_ch_name(row, sens_name)
+                    add_text_widget_binding(oid, channel, ("measurement", self, row, col))
+                    self.refresh(row, col)
+        self.bind("<Configure>", self.layout)
+
+    def layout(self, event):
+        # Match the actual grid rows, including rows enlarged by the control buttons.
+        for (row, col), (box, text) in self.cells.items():
+            _, top, _, height = self.master.grid_bbox(6, row)
+            left = sum(self.widths[:col])
+            right = left + self.widths[col]
+            self.coords(box, left, top, right - 1, top + height - 1)
+            self.coords(text, (left + right) / 2, top + height / 2)
+
+    def refresh(self, row, col):
+        value, color = sensor_display(row, self.sens_name, self.oids[col])
+        old_value, old_color = self.displayed.get((row, col), (None, None))
+        box, text = self.cells[row, col]
+        if value != old_value:
+            self.itemconfigure(text, text=value)
+            width = self.table_font.measure(value) + 6
+            if width > self.widths[col]:
+                self.widths[col] = width
+                self.configure(width=sum(self.widths))
+        if color != old_color:
+            self.itemconfigure(box, fill=color)
+        self.displayed[row, col] = value, color
+
+
 def create_frame(root, rows, columns, sens_name):
     frame = tk.Frame(root)
     labels = []
     buttons = []
 
+    SensorMeasurements(frame, rows, sens_name)
     for row in range(rows):
         row_labels = []
         row_buttons = []
 
-        for col in range(columns):
+        for col in range(min(columns, 6)):
+            # Each spanning cell needs only one widget at its grid position.
+            if col == 0 and row > 1:
+                continue
+            if row == 7 and col in (3, 4):
+                continue
+            if row == 6 and col == 1:
+                # The shared HV setpoint displays the P-side value (row 7).
+                continue
+
             #Sensor name
             if row >= 1 and col == 0:
-                merged_frame = tk.Frame(frame, borderwidth=1, relief="solid")
-                merged_frame.grid(row=1, column=0, rowspan=rows-1, sticky="nsew")
-                merged_frame.grid_columnconfigure(0, weight=1)
-                merged_frame.grid_rowconfigure(0, weight=1)
 
                 label_text = f"{sens_name}"
-                label = tk.Label(merged_frame, text=label_text, bg='gray70')
-                label.grid(sticky="nsew")
+                lv_channel = name_to_number.get(f"{sens_name}_P2.5", "")
+                if lv_channel.startswith("u") and lv_channel[1:].isdigit():
+                    crate_number = int(lv_channel[1:]) // 100
+                    label_text += f"\n(c{crate_number})"
+                cell = tk.Frame(frame, borderwidth=1, relief="solid", bg="gray70")
+                cell.grid(row=row, column=col, rowspan=rows-1, sticky="nsew")
+                group = tk.Frame(cell, bg="gray70")
+                group.pack(expand=True)
+                mark = tk.BooleanVar(master=cell, value=(sens_name, "HV") in default_marks)
+                marked_sensors[sens_name] = mark
+                tk.Checkbutton(group, variable=mark, bg="gray70").pack()
+                label = tk.Label(group, text=label_text, bg="gray70")
+                label.pack()
                 row_labels.append(label)
 
             #LV name
             elif row > 0 and row < 5 and col == 1:
-                subframe = tk.Frame(frame, borderwidth=1, relief="solid")
-                subframe.grid(row=row, column=col, sticky="nsew")
-                subframe.grid_columnconfigure(0, weight=1)
-                subframe.grid_rowconfigure(0, weight=1)
                 bg_color = 'gray70'
 
                 if row == 1:
@@ -898,8 +1461,25 @@ def create_frame(root, rows, columns, sens_name):
                 elif row == 4:
                     label_text = 'N 1.2V'
 
-                label = tk.Label(subframe, text=label_text, bg=bg_color)
-                label.grid(sticky="nsew")
+                if row in (1, 3):
+                    side = "P" if row == 1 else "N"
+                    mark = tk.BooleanVar(master=frame, value=(sens_name, side) in default_marks)
+                    marked_lv_sides[sens_name, side] = mark
+                    cell = tk.Frame(frame, bg=bg_color, borderwidth=1, relief="solid")
+                    cell.grid(row=row, column=col, sticky="nsew")
+                    # Equal side columns keep the voltage text on the same centerline as the 1.2V row.
+                    for side_col in (0, 2):
+                        cell.grid_columnconfigure(side_col, weight=1, uniform="side")
+                    cell.grid_rowconfigure(0, weight=1)
+                    check = tk.Checkbutton(cell, variable=mark, bg=bg_color, padx=0)
+                    check.grid(row=0, column=0, sticky="e")
+                    label = tk.Label(cell, text=label_text, bg=bg_color)
+                    label.grid(row=0, column=1)
+                    for widget in (cell, label):
+                        widget.bind("<Button-1>", lambda event, button=check: button.invoke())
+                else:
+                    label = tk.Label(frame, borderwidth=1, relief="solid", text=label_text, bg=bg_color)
+                    label.grid(row=row, column=col, sticky="nsew")
                 row_labels.append(label)
 
             #HV outputVoltage
@@ -918,9 +1498,14 @@ def create_frame(root, rows, columns, sens_name):
 
                 label.grid(row=0, column=0, sticky="nsew")
                 row_labels.append(label)
+                ### text_update_items.append(('sensor', label, row, sens_name, 'outputVoltage'))
+                ch_name = sensor_row_to_ch_name(row, sens_name)
+                add_text_widget_binding('outputVoltage', ch_name, ('sensor',label, row, sens_name))
                 update_text(label,row,sens_name,'outputVoltage')
 
-                button.grid(row=0, column=1, sticky="nsew")
+                target_label = tk.Label(merged_frame, textvariable=hv_target_text(sens_name), bg='gray90')
+                target_label.grid(row=1, column=0, sticky="nsew")
+                button.grid(row=0, column=1, rowspan=2, sticky="nsew")
                 row_buttons.append(button)
 
             #LV Power & UserConfig
@@ -943,6 +1528,22 @@ def create_frame(root, rows, columns, sens_name):
 
                     button.grid(row=0, column=0, sticky=tk.EW)
                     row_buttons.append(button)
+
+                    if row == 1:
+                        ch_name = str(sens_name) + '_P2.5'
+                    elif row == 2:
+                        ch_name = str(sens_name) + '_P2.3'
+                    elif row == 3:
+                        ch_name = str(sens_name) + '_N2.5'
+                    elif row == 4:
+                        ch_name = str(sens_name) + '_N2.3'
+                    else:
+                        ch_name = None
+                    if ch_name is not None:
+                        #button_update_items.append(('onoff_sensor', button, row, sens_name))
+                        add_button_widget_binding('outputSwitch', ch_name,
+                                                  ('onoff_sensor', button, row, sens_name))
+
                     update_on_off_button(button,row,sens_name)
 
                 if col == 5:
@@ -964,6 +1565,12 @@ def create_frame(root, rows, columns, sens_name):
 
                     button.grid(row=0, column=0, sticky=tk.EW)
                     row_buttons.append(button)
+                    ### button_update_items.append(('userconfig_sensor', button, row, sens_name))
+                    
+                    ch_name = sensor_row_to_ch_name(row, sens_name)
+                    if ch_name is not None:
+                        add_button_widget_binding('outputUserConfig', ch_name,
+                                                  ('userconfig_sensor', button, row, sens_name))
                     update_userconfig_button(button,row,sens_name)
 
 
@@ -1003,6 +1610,8 @@ def create_frame(root, rows, columns, sens_name):
                 label = tk.Label(subframe, text=label_text, bg= 'gray90')
                 label.grid(row=0, column=0, sticky="nsew")
                 row_labels.append(label)
+                ### text_update_items.append(('sensor', label, row, sens_name, 'outputVoltage'))
+                add_text_widget_binding('outputVoltage', ch_name, ('sensor', label, row, sens_name))
                 update_text(label,row, sens_name, 'outputVoltage')
 
                 button_text = "Fix"
@@ -1031,67 +1640,26 @@ def create_frame(root, rows, columns, sens_name):
 
             #HV NorP
             elif row > 5 and col == 5:
-                subframe = tk.Frame(frame, borderwidth=1, relief="solid")
-                subframe.grid(row=row, column=col, sticky="nsew")
-                subframe.grid_columnconfigure(0, weight=1)
-                subframe.grid_rowconfigure(0, weight=1)
 
                 if row == 6:
                     label_text = "N(+)"
                 else:
                     label_text = "P(-)"
-                label = tk.Label(subframe, text=label_text, bg= 'gray70')
-                label.grid(sticky="nsew")
+                label = tk.Label(frame, borderwidth=1, relief="solid", text=label_text, bg= 'gray70')
+                label.grid(row=row, column=col, sticky="nsew")
                 row_labels.append(label)
-
-            #LV/HV measurement
-            elif row != 0 and row != 5 and (col == 6 or col == 7 or col == 8):
-                #outputMeasurementTerminalVoltage
-                if col == 6:
-                    subframe = tk.Frame(frame, borderwidth=1, relief="solid")
-                    subframe.grid(row=row, column=col, sticky="nsew")
-                    subframe.grid_columnconfigure(0, weight=1)
-                    subframe.grid_rowconfigure(0, weight=1)
-                    label_text = '0'
-                    label = tk.Label(subframe, text=label_text, bg= 'gray90')
-                    label.grid(sticky="nsew")
-                    row_labels.append(label)
-                    update_text(label,row,sens_name,'outputMeasurementTerminalVoltage')
-
-                #outputMeasurementSenseVoltage
-                if col == 7:
-                    subframe = tk.Frame(frame, borderwidth=1, relief="solid")
-                    subframe.grid(row=row, column=col, sticky="nsew")
-                    subframe.grid_columnconfigure(0, weight=1)
-                    subframe.grid_rowconfigure(0, weight=1)
-                    label_text = '0'
-                    label = tk.Label(subframe, text=label_text, bg= 'gray90')
-                    label.grid(sticky="nsew")
-                    row_labels.append(label)
-                    update_text(label,row,sens_name,'outputMeasurementSenseVoltage')
-
-                #outputMeasurementCurrent
-                if col == 8:
-                    subframe = tk.Frame(frame, borderwidth=1, relief="solid")
-                    subframe.grid(row=row, column=col, sticky="nsew")
-                    subframe.grid_columnconfigure(0, weight=1)
-                    subframe.grid_rowconfigure(0, weight=1)
-                    label_text = '0'
-                    label = tk.Label(subframe, text=label_text, bg= 'gray90')
-                    label.grid(sticky="nsew")
-                    row_labels.append(label)
-                    update_text(label,row,sens_name,'outputMeasurementCurrent')
 
             #LV MaxTV
             elif row != 0 and row != 5 and row != 6 and row != 7 and col == 4:
-                subframe = tk.Frame(frame, borderwidth=1, relief="solid")
-                subframe.grid(row=row, column=col, sticky="nsew")
-                subframe.grid_columnconfigure(0, weight=1)
-                subframe.grid_rowconfigure(0, weight=1)
                 label_text = '0'
-                label = tk.Label(subframe, text=label_text, bg= 'gray90')
-                label.grid(sticky="nsew")
+                label = tk.Label(frame, borderwidth=1, relief="solid", text=label_text, bg= 'gray90')
+                label.grid(row=row, column=col, sticky="nsew")
                 row_labels.append(label)
+                ### text_update_items.append(('sensor', label, row, sens_name, 'outputSupervisionMaxTerminalVoltage'))
+                ch_name = sensor_row_to_ch_name(row, sens_name)
+                max_tv_labels.append(label)
+                label.bind("<Button-1>", lambda event, channel=ch_name: max_terminal_voltage_window(channel))
+                add_text_widget_binding('outputSupervisionMaxTerminalVoltage', ch_name, ('sensor', label, row, sens_name))
                 update_text(label,row,sens_name,'outputSupervisionMaxTerminalVoltage')
 
             #HV current detail botton
@@ -1108,10 +1676,6 @@ def create_frame(root, rows, columns, sens_name):
 
             else:
                 # Other frames
-                subframe = tk.Frame(frame, borderwidth=1, relief="solid")
-                subframe.grid(row=row, column=col, sticky="nsew")
-                subframe.grid_columnconfigure(0, weight=1)
-                subframe.grid_rowconfigure(0, weight=1)
 
                 if row == 0:
                     bg_color = 'gray70'
@@ -1127,12 +1691,6 @@ def create_frame(root, rows, columns, sens_name):
                         label_text = "MaxTV [V]"
                     elif col == 5:
                         label_text = "SW mode"
-                    elif col == 6:
-                        label_text = "TVmeas [V]"
-                    elif col == 7:
-                        label_text = "Vmeas [V]"
-                    elif col == 8:
-                        label_text = "Imeas [A]"
                 elif row == 5:
                     bg_color = 'gray70'
                     if col == 1:
@@ -1145,24 +1703,33 @@ def create_frame(root, rows, columns, sens_name):
                         label_text = "I mon"
                     elif col == 5:
                         label_text = "N/P"
-                    elif col == 6:
-                        label_text = "TVmeas [V]"
-                    elif col == 7:
-                        label_text = "Vmeas [V]"
-                    elif col == 8:
-                        label_text = "Imeas [uA]"
                 else:
                     bg_color = 'gray90'
                     label_text = '0'
 
-                label = tk.Label(subframe, text=label_text, bg=bg_color)
-                label.grid(sticky="nsew")
+                label = tk.Label(frame, borderwidth=1, relief="solid", text=label_text, bg=bg_color)
+                label.grid(row=row, column=col, sticky="nsew")
                 row_labels.append(label)
 
         labels.append(row_labels)
         buttons.append(row_buttons)
     return frame, labels, buttons
 
+def sensor_row_to_ch_name(row, sens_name):
+    if row == 1:
+        return str(sens_name) + '_P2.5'
+    elif row == 2:
+        return str(sens_name) + '_P2.3'
+    elif row == 3:
+        return str(sens_name) + '_N2.5'
+    elif row == 4:
+        return str(sens_name) + '_N2.3'
+    elif row == 6:
+        return str(sens_name) + '_N_HV'
+    elif row == 7:
+        return str(sens_name) + '_P_HV'
+    return None
+                                            
 def create_frame_device(root,device,device_rows,columns):
     frame = tk.Frame(root)
     labels = []
@@ -1199,10 +1766,6 @@ def create_frame_device(root,device,device_rows,columns):
 
             #Device initial
             if row == 0 and col != 0:
-                subframe = tk.Frame(frame, borderwidth=1, relief="solid")
-                subframe.grid(row=row, column=col, sticky="nsew")
-                subframe.grid_columnconfigure(0, weight=1)
-                subframe.grid_rowconfigure(0, weight=1)
 
                 bg_color = 'gray70'
                 if col == 1:
@@ -1222,27 +1785,21 @@ def create_frame_device(root,device,device_rows,columns):
                 elif col == 8:
                     label_text = "Imeas [A]"
 
-                label = tk.Label(subframe, text=label_text, bg=bg_color)
-                label.grid(sticky="nsew")
+                label = tk.Label(frame, borderwidth=1, relief="solid", text=label_text, bg=bg_color)
+                label.grid(row=row, column=col, sticky="nsew")
                 row_labels.append(label)
 
             elif row >= 0 and col == 0:
-                merged_frame = tk.Frame(frame, borderwidth=1, relief="solid")
-                merged_frame.grid(row=0, column=0, rowspan=device_rows, sticky="nsew")
-                merged_frame.grid_columnconfigure(0, weight=1)
-                merged_frame.grid_rowconfigure(0, weight=1)
+                if row > 0:
+                    continue
 
                 label_text = device
-                label = tk.Label(merged_frame, text=label_text, bg='gray70')
-                label.grid(sticky="nsew")
+                label = tk.Label(frame, borderwidth=1, relief="solid", text=label_text, bg='gray70')
+                label.grid(row=row, column=col, rowspan=device_rows, sticky="nsew")
                 row_labels.append(label)
 
             #Sensor name
             elif col == 1:
-                subframe = tk.Frame(frame, borderwidth=1, relief="solid")
-                subframe.grid(row=row, column=col, sticky="nsew")
-                subframe.grid_columnconfigure(0, weight=1)
-                subframe.grid_rowconfigure(0, weight=1)
                 bg_color = 'gray70'
 
                 if device == 'GBT':
@@ -1250,8 +1807,8 @@ def create_frame_device(root,device,device_rows,columns):
                 else:
                     label_text = rp_row_sens[row]
 
-                label = tk.Label(subframe, text=label_text, bg=bg_color)
-                label.grid(sticky="nsew")
+                label = tk.Label(frame, borderwidth=1, relief="solid", text=label_text, bg=bg_color)
+                label.grid(row=row, column=col, sticky="nsew")
                 row_labels.append(label)
 
             #LV Power & UserConfig
@@ -1272,6 +1829,9 @@ def create_frame_device(root,device,device_rows,columns):
                         button = tk.Button(subframe, text=button_text_onoff, command=lambda r=row: on_off_device_wd(rp_row_ch_name[r-0],'outputSwitch'), bg=button_bg_onoff )
                     button.grid(row=0, column=0, sticky=tk.EW)
                     row_buttons.append(button)
+                    ### button_update_items.append(('onoff_device', button, ch_name))
+                    add_button_widget_binding('outputSwitch', ch_name,
+                                              ('onoff_device', button, ch_name))
                     update_on_off_device_button(button,ch_name)
 
                 else:
@@ -1290,6 +1850,9 @@ def create_frame_device(root,device,device_rows,columns):
                         button = tk.Button(subframe, text=button_text_onoff, command=lambda r=row: on_off_device_wd(rp_row_ch_name[r],'outputUserConfig'), bg=button_bg_onoff )
                     button.grid(row=0, column=0, sticky=tk.EW)
                     row_buttons.append(button)
+                    ### button_update_items.append(('userconfig_device', button, ch_name))
+                    add_button_widget_binding('outputUserConfig', ch_name,
+                                              ('userconfig_device', button, ch_name))
                     update_userconfig_device_button(button,ch_name)
 
             #LV outputVoltage
@@ -1317,14 +1880,12 @@ def create_frame_device(root,device,device_rows,columns):
                 button.grid(row=0, column=1, sticky="nsew")
                 row_labels.append(label)
                 row_buttons.append(button)
+                ### text_update_items.append(('device', label, ch_name, 'outputVoltage'))
+                add_text_widget_binding('outputVoltage', ch_name, ('device', label, ch_name))
                 update_device_text(label,ch_name,'outputVoltage')
 
             #LV MaxTV
             elif col == 4:
-                subframe = tk.Frame(frame, borderwidth=1, relief="solid")
-                subframe.grid(row=row, column=col, sticky="nsew")
-                subframe.grid_columnconfigure(0, weight=1)
-                subframe.grid_rowconfigure(0, weight=1)
 
                 if device == 'GBT':
                     ch_name=gbt_row_ch_name[row]
@@ -1332,16 +1893,17 @@ def create_frame_device(root,device,device_rows,columns):
                 else:
                     ch_name=rp_row_ch_name[row]
                     label_text = get_value_use_all(rp_row_ch_name[row],'outputSupervisionMaxTerminalVoltage')
-                label = tk.Label(subframe, text=label_text, bg= 'gray90')
+                label = tk.Label(frame, borderwidth=1, relief="solid", text=label_text, bg= 'gray90')
+                ### text_update_items.append(('device', label, ch_name, 'outputSupervisionMaxTerminalVoltage'))
+                max_tv_labels.append(label)
+                label.bind("<Button-1>", lambda event, channel=ch_name: max_terminal_voltage_window(channel))
+                add_text_widget_binding('outputSupervisionMaxTerminalVoltage', ch_name,
+                                        ('device', label, ch_name))
                 update_device_text(label,ch_name,'outputSupervisionMaxTerminalVoltage')
-                label.grid(row=0, column=0, sticky="nsew")
+                label.grid(row=row, column=col, sticky="nsew")
                 row_labels.append(label)
 
             else:
-                subframe = tk.Frame(frame, borderwidth=1, relief="solid")
-                subframe.grid(row=row, column=col, sticky="nsew")
-                subframe.grid_columnconfigure(0, weight=1)
-                subframe.grid_rowconfigure(0, weight=1)
 
                 if col == 6:
                     if device == 'GBT':
@@ -1350,7 +1912,10 @@ def create_frame_device(root,device,device_rows,columns):
                     else:
                         ch_name=rp_row_ch_name[row]
                         label_text = get_value_use_all(rp_row_ch_name[row],'outputMeasurementTerminalVoltage')
-                    label = tk.Label(subframe, text=label_text, bg= 'gray90')
+                    label = tk.Label(frame, borderwidth=1, relief="solid", text=label_text, bg= 'gray90')
+                    ### text_update_items.append(('device', label, ch_name, 'outputMeasurementTerminalVoltage'))
+                    add_text_widget_binding('outputMeasurementTerminalVoltage', ch_name,
+                                            ('device', label, ch_name))
                     update_device_text(label,ch_name,'outputMeasurementTerminalVoltage')
 
                 if col == 7:
@@ -1360,7 +1925,10 @@ def create_frame_device(root,device,device_rows,columns):
                     else:
                         ch_name=rp_row_ch_name[row]
                         label_text = get_value_use_all(rp_row_ch_name[row],'outputMeasurementSenseVoltage')
-                    label = tk.Label(subframe, text=label_text, bg= 'gray90')
+                    label = tk.Label(frame, borderwidth=1, relief="solid", text=label_text, bg= 'gray90')
+                    ### text_update_items.append(('device', label, ch_name, 'outputMeasurementSenseVoltage'))
+                    add_text_widget_binding('outputMeasurementSenseVoltage', ch_name,
+                                            ('device', label, ch_name))
                     update_device_text(label,ch_name,'outputMeasurementSenseVoltage')
 
                 if col == 8:
@@ -1370,10 +1938,13 @@ def create_frame_device(root,device,device_rows,columns):
                     else:
                         ch_name=rp_row_ch_name[row]
                         label_text = get_value_use_all(rp_row_ch_name[row],'outputMeasurementCurrent')
-                    label = tk.Label(subframe, text=label_text, bg= 'gray90')
+                    label = tk.Label(frame, borderwidth=1, relief="solid", text=label_text, bg= 'gray90')
+                    ### text_update_items.append(('device', label, ch_name, 'outputMeasurementCurrent'))
+                    add_text_widget_binding('outputMeasurementCurrent', ch_name,
+                                            ('device', label, ch_name))
                     update_device_text(label,ch_name,'outputMeasurementCurrent')
 
-                label.grid(row=0, column=0, sticky="nsew")
+                label.grid(row=row, column=col, sticky="nsew")
                 row_labels.append(label)
 
         labels.append(row_labels)
@@ -1418,6 +1989,175 @@ def create_gui(root_frame):
         frame_grid.append(row_frames)
 
 
+def place_window_near_mouse(window, dx=20, dy=20):
+    root.update_idletasks()
+
+    x = root.winfo_pointerx() + dx
+    y = root.winfo_pointery() + dy
+
+    screen_w = root.winfo_screenwidth()
+    screen_h = root.winfo_screenheight()
+
+    win_w = window.winfo_reqwidth()
+    win_h = window.winfo_reqheight()
+
+    if x + win_w > screen_w:
+        x = max(0, screen_w - win_w)
+    if y + win_h > screen_h:
+        y = max(0, screen_h - win_h)
+
+    window.geometry(f"+{x}+{y}")
+
+remote_pending = False
+remote_result = {}
+last_sample = {}
+sample_time = 0
+ramp_results = {}
+lv_busy = False
+lv_result = None
+
+
+def remote_status():
+    with snmp_data_lock:
+        age = round(time.monotonic() - sample_time, 1) if sample_time else None
+        valid = cache.fresh(sample_time)
+        info = sample_info
+        readings = {ch: {oid: last_sample.get(oid, {}).get(ch) if valid else None for oid in object_list
+                         if oid != "outputUserConfig"}
+                    for ch, name in number_to_name.items() if name.split("_")[0] in marked_sensors}
+    return dict(window=control_window, modules=list(marked_sensors),
+                hv=[s for s, mark in marked_sensors.items() if mark.get()],
+                lv=[s + side for (s, side), mark in marked_lv_sides.items() if mark.get()],
+                pending=remote_pending, last_request=remote_result,
+                ramps=list(active_ramps), ramp_results=ramp_results,
+                plots_ready=list(plot_buttons.values()),
+                lv_busy=lv_busy, lv_result=lv_result, sample_age_s=age,
+                sample_fresh=valid, sample_ok=valid and not info.get("errors") and not info.get("missing"),
+                sample_time_unix=info.get("timestamp"), sample_duration_s=info.get("duration"),
+                sample_reader=info.get("reader"),
+                sample_pid=info.get("pid"), sample_errors=info.get("errors", {}),
+                sample_missing=info.get("missing", {}),
+                channels={number_to_name[ch]: dict(channel=ch, **values) for ch, values in readings.items()})
+
+
+def control_plan(words):
+    if len(words) not in (3, 4):
+        raise ValueError("Expected hv/lv ACTION all or hv ACTION MODULE or lv ACTION MODULE P/N/PN")
+    kind, action, module = words[:3]
+    if kind not in ("hv", "lv"):
+        raise ValueError("Expected hv or lv")
+    if module == "all" and len(words) == 3:
+        if kind == "hv":
+            targets = [(s, "PN") for s, mark in marked_sensors.items() if mark.get()]
+        else:
+            targets = [key for key, mark in marked_lv_sides.items() if mark.get()]
+    elif kind == "hv" and module in marked_sensors and len(words) == 3:
+        targets = [(module, "PN")]
+    elif kind == "lv" and module in marked_sensors and len(words) == 4 and words[3] in ("p", "n", "pn"):
+        sides = words[3].upper()
+        targets = [(module, side) for side in sides]
+    else:
+        raise ValueError("Invalid module, window or side")
+    if not targets:
+        raise ValueError("No checked targets")
+    if kind == "hv" and action == "stop":
+        selected = [s for s, _ in targets]
+        cancel = (remote_pending and remote_result["operation"].startswith("hv")
+                  and any(s in selected for s in remote_result["starts"]))
+        return dict(operation="stop", targets=[s for s in selected if s in active_ramps],
+                    cancel_pending=cancel)
+    if lv_busy or any(s in active_ramps for s, _ in targets):
+        raise ValueError("Operation in progress")
+    if kind == "lv":
+        if action not in ("on", "off"):
+            raise ValueError("Expected on/off")
+        channels = [name_to_number[f"{s}_{side}{rail}"] for s, side in targets
+                    for rail in ("2.5", "2.3")]
+        return dict(operation="lv " + action, targets=targets, channels=channels)
+    if action not in ("on", "off", "up", "down"):
+        raise ValueError("Expected up/down/on/off/stop")
+    up = action in ("up", "on")
+    target = float(DEFAULT_HV_RAMP_UP_TARGET) if up else 0.0
+    starts = {}
+    with snmp_data_lock:
+        if not cache.fresh(sample_time):
+            raise ValueError("No recent SNMP sample")
+        for sensor, sides in targets:
+            values = []
+            for side in sides:
+                ch = name_to_number[f"{sensor}_{side}_HV"]
+                v = float(last_sample["outputVoltage"][ch])
+                switch = last_sample["outputSwitch"][ch]
+                if not math.isfinite(v) or v < 0 or (up and v > target):
+                    raise ValueError(f"{ch}: check HV setpoint")
+                if switch != ("1" if v else "0"):
+                    raise ValueError(f"{ch}: check switch and setpoint in GUI")
+                values.append(v)
+            if len(set(values)) != 1:
+                raise ValueError(f"{sensor}: unequal P/N setpoints")
+            if values[0] != target:
+                starts[sensor] = values[0]
+    return dict(operation="hv up" if up else "hv down", targets=targets, starts=starts,
+                target_V=target, step_V=5 if up else 10, interval_s=15 if up else 10)
+
+
+def dispatch_control(words):
+    global remote_pending, remote_result
+    mode, *args = [word.lower() for word in words]
+    if mode not in ("preview", "apply"):
+        raise ValueError("Invalid mode")
+    if args == ["status"]:
+        return remote_status()
+    if args[:1] == ["plot"]:
+        return plot_command(args, apply=mode == "apply")
+    if args[:1] == ["checks"]:
+        return checkbox_command(args[1:], apply=mode == "apply")
+    plan = control_plan(args)
+    if mode == "preview":
+        return dict(state="preview", **plan)
+    if plan["operation"] == "stop":
+        if plan["cancel_pending"]:
+            remote_result["stop_requested"] = True
+        for sensor in plan["targets"]:
+            stop_task(sensor)
+        return dict(state="stop_requested", **plan)
+    if remote_pending or root.grab_current() is not None:
+        raise ValueError("Dialog or request pending")
+    if plan.get("starts") == {}:
+        return dict(state="already_at_target", **plan)
+    remote_pending = True
+    remote_result = dict(state="queued", **plan)
+
+    def run():
+        global remote_pending
+        try:
+            if remote_result.get("stop_requested"):
+                remote_result["state"] = "cancelled"
+                return
+            if control_plan(args) != plan:
+                raise ValueError("Selection or setpoint changed. Request again.")
+            if args[0] == "lv":
+                switch_marked_lv(args[1] == "on", plan["targets"])
+            else:
+                for sensor, sides in plan["targets"]:
+                    if sensor in plan["starts"]:
+                        if not start_ramp(sensor, "RampUp" if plan["target_V"] else "RampDown",
+                                          plan["interval_s"], plan["step_V"], plan["starts"][sensor],
+                                          plan["target_V"]):
+                            raise RuntimeError(f"{sensor}: failed to start")
+            remote_result["state"] = "dispatched"
+        except Exception as exc:
+            remote_result.update(state="error", error=str(exc))
+        finally:
+            remote_pending = False
+
+    root.after_idle(run)
+    return remote_result
+
+
+control_window = str(iwin) if iwin in (1, 2) else "full"
+
+
 if __name__ == "__main__":
     '''root = tk.Tk()
     root.title("STS_Voltage_Manager")
@@ -1435,7 +2175,6 @@ if __name__ == "__main__":
     time_label.pack(padx=20)
     update_time_fun()
 
-    snmp_walk_all()
 
     screen_width = root.winfo_screenwidth()
     screen_height = root.winfo_screenheight()
@@ -1468,14 +2207,85 @@ if __name__ == "__main__":
 
     scrollbar = tk.Scrollbar(canvas, orient=tk.VERTICAL, command=canvas.yview)
 
-    snmp_walk_all()
+    try:
+        default_marks = checkbox_csv.read_marks(marks_path)
+    except FileNotFoundError:
+        default_marks = set()
+    except (OSError, ValueError, csv.Error) as exc:
+        messagebox.showwarning("Checkbox defaults", f"{marks_path.name}: {exc}\nStarting with all boxes unchecked.", parent=root)
+
     create_gui(frame)
+
+    worker = threading.Thread(target=snmp_walk_all_worker, daemon=True)
+    worker.start()
+
+    #update_all_widgets()
 
     canvas.configure(scrollregion=(0, 0, f"{window_width}", 1600))
     canvas.configure(yscrollcommand=scrollbar.set)
+
+    selection = ttk.Frame(root)
+    selection.pack(side=tk.BOTTOM, anchor=tk.E, padx=8, pady=3)
+    sample_label = tk.Label(selection)
+    sample_label.pack(side=tk.LEFT, padx=8)
+    process_changed_widgets()
+    ttk.Label(selection, text=f"checkbox ({control_window})  表示中のモジュールのみ").pack(side=tk.LEFT, padx=5)
+    for action, label in (("check", "Default CSVと照合"), ("load", "Default CSVを反映"),
+                          ("save", "名前を付けて保存…")):
+        ttk.Button(selection, text=label, command=lambda a=action: checkbox_dialog(a)).pack(
+            side=tk.LEFT, padx=5)
+
+    marked_controls = ttk.Frame(root)
+    marked_controls.pack(side=tk.BOTTOM, fill=tk.X, padx=5, pady=5)
+    ttk.Button(marked_controls, text="All HV up",
+               command=lambda: ramp_marked_sensors("RampUp")).pack(side=tk.LEFT, padx=4)
+    ttk.Button(marked_controls, text="All HV down",
+               command=lambda: ramp_marked_sensors("RampDown")).pack(side=tk.LEFT, padx=4)
+    ttk.Button(marked_controls, text="All HV stop",
+               command=stop_marked_ramps).pack(side=tk.LEFT, padx=4)
+
+    for action, enabled, padding in (("ON", True, (20, 4)), ("OFF", False, 4)):
+        button = ttk.Button(marked_controls, text=f"All LV {action}",
+                            command=lambda value=enabled: switch_marked_lv(value))
+        button.pack(side=tk.LEFT, padx=padding)
+        marked_lv_buttons.append(button)
+
+    max_tv_permission_button = tk.Button(
+        marked_controls, text="MaxTV変更許可（危険）", command=toggle_max_tv_edit,
+        bg="gray80", fg="black",
+    )
+    max_tv_permission_button.pack(side=tk.RIGHT)
 
     scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
     canvas.pack(expand=True, fill=tk.BOTH)
     canvas.create_window((0,0), window=frame, anchor="nw", width=f"{window_width}", height=1600)
 
+    def on_mousewheel(event):
+        # Ignore events from voltage dialogs and graph windows.
+        if event.widget.winfo_toplevel() != root:
+            return
+
+        if event.num == 4:       # Linux: scroll up
+            steps = -1
+        elif event.num == 5:     # Linux: scroll down
+            steps = 1
+        elif event.delta:        # Windows / macOS
+            steps = -1 if event.delta > 0 else 1
+        else:
+            return
+
+        canvas.yview_scroll(steps * 3, "units")
+        return "break"
+
+    root.bind("<Button-4>", on_mousewheel, add="+")
+    root.bind("<Button-5>", on_mousewheel, add="+")
+    root.bind("<MouseWheel>", on_mousewheel, add="+")
+
+    import sts_voltage_ctl
+    try:
+        sts_voltage_ctl.listen(root, control_window, dispatch_control)
+    except OSError as exc:
+        messagebox.showwarning("External control unavailable", str(exc), parent=root)
+
     root.mainloop()
+
